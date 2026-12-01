@@ -1,0 +1,521 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>Whale Dodge — Chips &amp; Mines</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body { width: 100%; height: 100%; overflow: hidden; background: #04122b; }
+  body { font-family: "Segoe UI", system-ui, -apple-system, sans-serif; }
+  #wrap {
+    position: relative; width: 100vw; height: 100vh;
+    display: flex; align-items: center; justify-content: center;
+  }
+  canvas {
+    display: block; background: linear-gradient(#062a55, #04122b);
+    border-radius: 8px; box-shadow: 0 0 40px rgba(40,140,255,.25);
+    touch-action: none;
+  }
+  .overlay {
+    position: absolute; inset: 0; display: flex; flex-direction: column;
+    align-items: center; justify-content: center; text-align: center;
+    color: #eaf4ff; background: rgba(3, 14, 34, 0.72); z-index: 5;
+    padding: 20px;
+  }
+  .overlay h1 { font-size: clamp(28px, 6vw, 52px); letter-spacing: 2px; color: #7cc4ff; text-shadow: 0 0 18px rgba(80,170,255,.8); }
+  .overlay h2 { font-size: clamp(22px, 4vw, 34px); color: #ffd76a; margin-bottom: 8px; }
+  .overlay p { font-size: clamp(14px, 2.4vw, 19px); line-height: 1.6; color: #cfe6ff; max-width: 520px; }
+  .overlay .big { font-size: clamp(20px, 3.4vw, 28px); color: #ffd76a; font-weight: 700; margin: 10px 0; }
+  .btn {
+    margin-top: 22px; padding: 14px 42px; font-size: 20px; font-weight: 700;
+    color: #04122b; background: #ffd76a; border: none; border-radius: 999px;
+    cursor: pointer; box-shadow: 0 4px 0 #b98f1d, 0 6px 18px rgba(0,0,0,.4);
+  }
+  .btn:active { transform: translateY(3px); box-shadow: 0 1px 0 #b98f1d; }
+  .keys { margin-top: 16px; font-size: 14px; color: #8fb8dd; }
+  .hidden { display: none !important; }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="game" width="640" height="480"></canvas>
+
+  <div id="titleScreen" class="overlay">
+    <h1>🐋 WHALE DODGE</h1>
+    <p style="margin-top:14px;">Dodge the falling <b style="color:#ff7b7b;">mines</b> and eat the glowing
+    <b style="color:#ffd76a;">chips</b> to score.</p>
+    <p>You have <b>3 lives</b>. A mine costs one life.<br>
+    Chips are worth <b>10 points</b> — grab a golden chip for <b>50</b>!</p>
+    <p class="big">How long can you survive?</p>
+    <button class="btn" id="startBtn">▶ START</button>
+    <div class="keys">Move: ← → ↑ ↓ or A / D / W / S &nbsp;•&nbsp; Touch / drag on mobile &nbsp;•&nbsp; P = pause</div>
+  </div>
+
+  <div id="gameOverScreen" class="overlay hidden">
+    <h2>GAME OVER</h2>
+    <p>The little whale ran out of lives…</p>
+    <p class="big" id="finalScore">Score: 0</p>
+    <p id="bestLine">Best: 0</p>
+    <button class="btn" id="restartBtn">↻ PLAY AGAIN</button>
+    <div class="keys">or press Enter / Space to restart</div>
+  </div>
+</div>
+
+<script>
+"use strict";
+/* Whale Dodge — a tiny original canvas game.
+   A small blue whale dodges falling mines and eats glowing chips.
+   Three lives, score, title screen, game-over screen, restart.
+   No external assets, no network. */
+
+var canvas = document.getElementById("game");
+var ctx = canvas.getContext("2d");
+var W = canvas.width, H = canvas.height;
+
+// Fit the fixed-size canvas into the window while keeping aspect ratio.
+function fitCanvas() {
+  var scale = Math.min(window.innerWidth / W, window.innerHeight / H);
+  canvas.style.width = Math.floor(W * scale) + "px";
+  canvas.style.height = Math.floor(H * scale) + "px";
+}
+window.addEventListener("resize", fitCanvas);
+fitCanvas();
+
+// ---------- game state ----------
+var STATE = { TITLE: 0, PLAYING: 1, PAUSED: 2, OVER: 3 };
+var state = STATE.TITLE;
+var score = 0;
+var lives = 3;
+var best = 0;
+var frame = 0;
+var spawnTimer = 0;
+var shake = 0;
+var flash = 0;
+
+var whale = {
+  x: W / 2, y: H - 90, w: 78, h: 44,
+  vx: 0, vy: 0, speed: 5.2,
+  invuln: 0,           // brief invulnerability after a hit
+  tilt: 0
+};
+
+var mines = [];   // falling hazards
+var chips = [];   // falling pickups
+var bubbles = []; // ambient decoration
+var particles = [];
+var stars = [];
+
+// ---------- helpers ----------
+function rand(a, b) { return a + Math.random() * (b - a); }
+function clamp(v, lo, hi) { return v < lo ? lo : (v > hi ? hi : v); }
+function circleHit(ax, ay, ar, bx, by, br) {
+  var dx = ax - bx, dy = ay - by;
+  return dx * dx + dy * dy < (ar + br) * (ar + br);
+}
+
+// ---------- input ----------
+var keys = {};
+window.addEventListener("keydown", function (e) {
+  var k = e.key.toLowerCase();
+  if (["arrowleft","arrowright","arrowup","arrowdown"," "].indexOf(k) >= 0) e.preventDefault();
+  keys[k] = true;
+  if (k === "p" && state === STATE.PLAYING) state = STATE.PAUSED;
+  else if (k === "p" && state === STATE.PAUSED) state = STATE.PLAYING;
+  if ((k === "enter" || k === " ") && state === STATE.TITLE) startGame();
+  else if ((k === "enter" || k === " ") && state === STATE.OVER) startGame();
+  if (k === " " && state === STATE.PAUSED) state = STATE.PLAYING;
+});
+window.addEventListener("keyup", function (e) { keys[e.key.toLowerCase()] = false; });
+
+// Touch / mouse drag: the whale follows the pointer.
+var pointer = { active: false, x: 0, y: 0 };
+function pointerPos(e) {
+  var rect = canvas.getBoundingClientRect();
+  var t = e.touches ? e.touches[0] : e;
+  return {
+    x: (t.clientX - rect.left) * (W / rect.width),
+    y: (t.clientY - rect.top) * (H / rect.height)
+  };
+}
+canvas.addEventListener("touchstart", function (e) {
+  e.preventDefault();
+  var p = pointerPos(e);
+  pointer.active = true; pointer.x = p.x; pointer.y = p.y;
+}, { passive: false });
+canvas.addEventListener("touchmove", function (e) {
+  e.preventDefault();
+  var p = pointerPos(e);
+  pointer.x = p.x; pointer.y = p.y;
+}, { passive: false });
+canvas.addEventListener("touchend", function () { pointer.active = false; });
+canvas.addEventListener("mousedown", function (e) {
+  var p = pointerPos(e);
+  pointer.active = true; pointer.x = p.x; pointer.y = p.y;
+});
+window.addEventListener("mousemove", function (e) {
+  if (!pointer.active) return;
+  var p = pointerPos(e);
+  pointer.x = p.x; pointer.y = p.y;
+});
+window.addEventListener("mouseup", function () { pointer.active = false; });
+
+// ---------- spawning ----------
+function spawnMine() {
+  var r = rand(13, 20);
+  mines.push({ x: rand(r + 6, W - r - 6), y: -r - 8, r: r, vy: rand(1.6, 2.6) + score / 900, spin: rand(-0.06, 0.06), a: rand(0, 6.28) });
+}
+function spawnChip(golden) {
+  var r = golden ? 13 : 11;
+  chips.push({ x: rand(r + 6, W - r - 6), y: -r - 8, r: r, vy: rand(1.4, 2.2), golden: !!golden, pulse: rand(0, 6.28) });
+}
+function spawnBubble(x, y) {
+  bubbles.push({ x: x + rand(-20, 20), y: y, r: rand(2, 6), vy: rand(0.5, 1.2), wob: rand(0, 6.28) });
+}
+function burst(x, y, color, n) {
+  for (var i = 0; i < n; i++) {
+    var a = rand(0, Math.PI * 2), s = rand(1, 4);
+    particles.push({ x: x, y: y, vx: Math.cos(a) * s, vy: Math.sin(a) * s, life: rand(20, 40), max: 40, color: color, r: rand(2, 5) });
+  }
+}
+
+// ---------- flow ----------
+function startGame() {
+  score = 0; lives = 3; frame = 0; spawnTimer = 0;
+  mines = []; chips = []; particles = []; shake = 0; flash = 0;
+  whale.x = W / 2; whale.y = H - 90; whale.vx = 0; whale.vy = 0; whale.invuln = 0;
+  document.getElementById("titleScreen").classList.add("hidden");
+  document.getElementById("gameOverScreen").classList.add("hidden");
+  state = STATE.PLAYING;
+}
+function gameOver() {
+  state = STATE.OVER;
+  if (score > best) best = score;
+  document.getElementById("finalScore").textContent = "Score: " + score;
+  document.getElementById("bestLine").textContent = "Best: " + best;
+  document.getElementById("gameOverScreen").classList.remove("hidden");
+}
+document.getElementById("startBtn").addEventListener("click", startGame);
+document.getElementById("restartBtn").addEventListener("click", startGame);
+
+// ---------- update ----------
+function update() {
+  frame++;
+
+  // Whale movement: keyboard
+  var ax = 0, ay = 0;
+  if (keys["arrowleft"] || keys["a"]) ax -= 1;
+  if (keys["arrowright"] || keys["d"]) ax += 1;
+  if (keys["arrowup"] || keys["w"]) ay -= 1;
+  if (keys["arrowdown"] || keys["s"]) ay += 1;
+  if (ax !== 0 || ay !== 0) {
+    var len = Math.sqrt(ax * ax + ay * ay);
+    whale.vx = (ax / len) * whale.speed;
+    whale.vy = (ay / len) * whale.speed;
+    pointer.active = false;
+  } else if (pointer.active) {
+    // Glide toward the pointer.
+    var dx = pointer.x - whale.x, dy = pointer.y - whale.y;
+    var d = Math.sqrt(dx * dx + dy * dy);
+    if (d > 4) {
+      var s = Math.min(whale.speed * 1.4, d * 0.18);
+      whale.vx = (dx / d) * s;
+      whale.vy = (dy / d) * s;
+    } else { whale.vx = 0; whale.vy = 0; }
+  } else { whale.vx = 0; whale.vy = 0; }
+
+  whale.x = clamp(whale.x + whale.vx, whale.w / 2 + 4, W - whale.w / 2 - 4);
+  whale.y = clamp(whale.y + whale.vy, 60, H - whale.h / 2 - 6);
+  whale.tilt = clamp(whale.vx * 0.04, -0.25, 0.25);
+  if (whale.invuln > 0) whale.invuln--;
+  if (frame % 14 === 0) spawnBubble(whale.x, whale.y - 10);
+
+  // Spawn rate ramps up as the score grows.
+  spawnTimer--;
+  if (spawnTimer <= 0) {
+    spawnTimer = Math.max(22, 62 - Math.floor(score / 60));
+    if (Math.random() < 0.62) spawnMine();
+    if (Math.random() < 0.55) spawnChip(Math.random() < 0.12); // 12% golden
+  }
+
+  // Mines
+  for (var i = mines.length - 1; i >= 0; i--) {
+    var m = mines[i];
+    m.y += m.vy; m.a += m.spin;
+    if (m.y - m.r > H) { mines.splice(i, 1); continue; }
+    if (whale.invuln === 0 && circleHit(whale.x, whale.y, 20, m.x, m.y, m.r * 0.85)) {
+      mines.splice(i, 1);
+      lives--;
+      whale.invuln = 90;
+      shake = 14; flash = 10;
+      burst(m.x, m.y, "#ff6b6b", 22);
+      burst(whale.x, whale.y, "#7cc4ff", 12);
+      if (lives <= 0) { gameOver(); return; }
+    }
+  }
+
+  // Chips
+  for (var j = chips.length - 1; j >= 0; j--) {
+    var c = chips[j];
+    c.y += c.vy; c.pulse += 0.12;
+    if (c.y - c.r > H) { chips.splice(j, 1); continue; }
+    if (circleHit(whale.x, whale.y, 24, c.x, c.y, c.r + 4)) {
+      chips.splice(j, 1);
+      var pts = c.golden ? 50 : 10;
+      score += pts;
+      burst(c.x, c.y, c.golden ? "#ffd76a" : "#8affc1", c.golden ? 24 : 12);
+    }
+  }
+
+  // Bubbles
+  for (var b = bubbles.length - 1; b >= 0; b--) {
+    var bb = bubbles[b];
+    bb.y -= bb.vy; bb.wob += 0.05; bb.x += Math.sin(bb.wob) * 0.4;
+    if (bb.y < -10) bubbles.splice(b, 1);
+  }
+
+  // Particles
+  for (var p = particles.length - 1; p >= 0; p--) {
+    var pt = particles[p];
+    pt.x += pt.vx; pt.y += pt.vy; pt.vy += 0.04; pt.life--;
+    if (pt.life <= 0) particles.splice(p, 1);
+  }
+
+  if (shake > 0) shake--;
+  if (flash > 0) flash--;
+}
+
+// ---------- drawing ----------
+function drawWhale(x, y, tilt, blink) {
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.rotate(tilt);
+  if (blink) ctx.globalAlpha = 0.35 + 0.3 * Math.sin(frame * 0.5);
+
+  // Tail
+  ctx.fillStyle = "#2f7fd0";
+  ctx.beginPath();
+  ctx.moveTo(-34, -2); ctx.quadraticCurveTo(-52, -18, -58, -8);
+  ctx.quadraticCurveTo(-48, 0, -58, 10);
+  ctx.quadraticCurveTo(-50, 16, -34, 6);
+  ctx.closePath(); ctx.fill();
+
+  // Body
+  var grad = ctx.createLinearGradient(0, -22, 0, 22);
+  grad.addColorStop(0, "#5aa9f0");
+  grad.addColorStop(1, "#1f6fc4");
+  ctx.fillStyle = grad;
+  ctx.beginPath();
+  ctx.ellipse(0, 0, 39, 21, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Belly
+  ctx.fillStyle = "#cfeaff";
+  ctx.beginPath();
+  ctx.ellipse(4, 9, 30, 11, 0, 0, Math.PI);
+  ctx.fill();
+
+  // Back fin
+  ctx.fillStyle = "#2f7fd0";
+  ctx.beginPath();
+  ctx.moveTo(-4, -20); ctx.quadraticCurveTo(2, -32, 12, -20);
+  ctx.closePath(); ctx.fill();
+
+  // Pectoral fin
+  ctx.fillStyle = "#2f7fd0";
+  ctx.beginPath();
+  ctx.ellipse(2, 14, 12, 5, 0.5, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Eye
+  ctx.fillStyle = "#062a55";
+  ctx.beginPath(); ctx.arc(24, -6, 4.2, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = "#ffffff";
+  ctx.beginPath(); ctx.arc(25.5, -7.5, 1.5, 0, Math.PI * 2); ctx.fill();
+
+  // Smile
+  ctx.strokeStyle = "#0b3a6b"; ctx.lineWidth = 2; ctx.lineCap = "round";
+  ctx.beginPath(); ctx.arc(28, 2, 7, 0.15 * Math.PI, 0.85 * Math.PI); ctx.stroke();
+
+  // Spout
+  if (frame % 90 < 20) {
+    ctx.strokeStyle = "rgba(190,225,255,0.8)"; ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(6, -22); ctx.quadraticCurveTo(2, -34, 6, -40);
+    ctx.moveTo(12, -22); ctx.quadraticCurveTo(14, -34, 10, -42);
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
+function drawMine(m) {
+  ctx.save();
+  ctx.translate(m.x, m.y);
+  ctx.rotate(m.a);
+  // Spikes
+  ctx.strokeStyle = "#8a8f96"; ctx.lineWidth = 4; ctx.lineCap = "round";
+  for (var k = 0; k < 8; k++) {
+    var a = (k / 8) * Math.PI * 2;
+    ctx.beginPath();
+    ctx.moveTo(Math.cos(a) * m.r * 0.7, Math.sin(a) * m.r * 0.7);
+    ctx.lineTo(Math.cos(a) * (m.r + 7), Math.sin(a) * (m.r + 7));
+    ctx.stroke();
+  }
+  // Body
+  var g = ctx.createRadialGradient(-5, -5, 2, 0, 0, m.r);
+  g.addColorStop(0, "#5a5f66"); g.addColorStop(1, "#23262b");
+  ctx.fillStyle = g;
+  ctx.beginPath(); ctx.arc(0, 0, m.r, 0, Math.PI * 2); ctx.fill();
+  // Red core
+  ctx.fillStyle = "#ff5252";
+  ctx.beginPath(); ctx.arc(0, 0, m.r * 0.32, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = "#ffb3b3";
+  ctx.beginPath(); ctx.arc(-2, -2, m.r * 0.12, 0, Math.PI * 2); ctx.fill();
+  ctx.restore();
+}
+
+function drawChip(c) {
+  var glow = 10 + Math.sin(c.pulse) * 4;
+  ctx.save();
+  ctx.translate(c.x, c.y);
+  ctx.shadowColor = c.golden ? "#ffd76a" : "#7dffb0";
+  ctx.shadowBlur = glow;
+  ctx.fillStyle = c.golden ? "#ffd76a" : "#5eead4";
+  ctx.beginPath(); ctx.arc(0, 0, c.r, 0, Math.PI * 2); ctx.fill();
+  ctx.shadowBlur = 0;
+  ctx.fillStyle = c.golden ? "#b98f1d" : "#0f766e";
+  ctx.font = "bold " + (c.golden ? 15 : 13) + "px sans-serif";
+  ctx.textAlign = "center"; ctx.textBaseline = "middle";
+  ctx.fillText(c.golden ? "★" : "◆", 0, 1);
+  ctx.restore();
+}
+
+function drawHUD() {
+  ctx.fillStyle = "rgba(3,14,34,0.55)";
+  ctx.fillRect(0, 0, W, 44);
+  ctx.fillStyle = "#eaf4ff";
+  ctx.font = "bold 19px sans-serif";
+  ctx.textAlign = "left"; ctx.textBaseline = "middle";
+  ctx.fillText("SCORE  " + score, 14, 23);
+  ctx.textAlign = "right";
+  ctx.fillStyle = "#ffd76a";
+  ctx.fillText("BEST  " + best, W - 14, 23);
+  // Lives as hearts
+  ctx.textAlign = "center";
+  for (var i = 0; i < 3; i++) {
+    ctx.font = "18px sans-serif";
+    ctx.fillStyle = i < lives ? "#ff6b81" : "rgba(255,255,255,0.25)";
+    ctx.fillText("♥", W / 2 - 28 + i * 28, 23);
+  }
+}
+
+function drawBackground() {
+  // Gradient sea
+  var g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, "#0a3a6e"); g.addColorStop(0.6, "#062a55"); g.addColorStop(1, "#04122b");
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, W, H);
+  // Light rays
+  ctx.save();
+  ctx.globalAlpha = 0.05;
+  ctx.fillStyle = "#bfe3ff";
+  for (var i = 0; i < 3; i++) {
+    ctx.beginPath();
+    var x0 = 80 + i * 220;
+    ctx.moveTo(x0, 0); ctx.lineTo(x0 + 70, 0); ctx.lineTo(x0 + 180, H); ctx.lineTo(x0 + 40, H);
+    ctx.closePath(); ctx.fill();
+  }
+  ctx.restore();
+  // Stars / plankton dots
+  ctx.fillStyle = "rgba(180,220,255,0.5)";
+  for (var s = 0; s < stars.length; s++) {
+    var st = stars[s];
+    ctx.globalAlpha = 0.25 + 0.35 * Math.abs(Math.sin(frame * 0.02 + st.ph));
+    ctx.fillRect(st.x, st.y, 2, 2);
+  }
+  ctx.globalAlpha = 1;
+  // Sandy floor
+  ctx.fillStyle = "#123a5c";
+  ctx.beginPath();
+  ctx.moveTo(0, H - 14);
+  ctx.quadraticCurveTo(W * 0.3, H - 26, W * 0.6, H - 12);
+  ctx.quadraticCurveTo(W * 0.85, H - 4, W, H - 16);
+  ctx.lineTo(W, H); ctx.lineTo(0, H);
+  ctx.closePath(); ctx.fill();
+}
+
+function draw() {
+  ctx.save();
+  if (shake > 0) ctx.translate(rand(-shake, shake) * 0.5, rand(-shake, shake) * 0.5);
+
+  drawBackground();
+
+  // Bubbles
+  ctx.strokeStyle = "rgba(190,225,255,0.55)";
+  ctx.lineWidth = 1.2;
+  for (var b = 0; b < bubbles.length; b++) {
+    ctx.beginPath(); ctx.arc(bubbles[b].x, bubbles[b].y, bubbles[b].r, 0, Math.PI * 2); ctx.stroke();
+  }
+
+  for (var i = 0; i < chips.length; i++) drawChip(chips[i]);
+  for (var j = 0; j < mines.length; j++) drawMine(mines[j]);
+
+  // Whale (blink while invulnerable)
+  drawWhale(whale.x, whale.y, whale.tilt, whale.invuln > 0);
+
+  // Particles
+  for (var p = 0; p < particles.length; p++) {
+    var pt = particles[p];
+    ctx.globalAlpha = Math.max(0, pt.life / pt.max);
+    ctx.fillStyle = pt.color;
+    ctx.beginPath(); ctx.arc(pt.x, pt.y, pt.r, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+
+  if (state === STATE.PLAYING || state === STATE.PAUSED) drawHUD();
+
+  if (state === STATE.PAUSED) {
+    ctx.fillStyle = "rgba(3,14,34,0.6)";
+    ctx.fillRect(0, 0, W, H);
+    ctx.fillStyle = "#eaf4ff";
+    ctx.font = "bold 34px sans-serif";
+    ctx.textAlign = "center"; ctx.textBaseline = "middle";
+    ctx.fillText("PAUSED", W / 2, H / 2 - 10);
+    ctx.font = "16px sans-serif";
+    ctx.fillText("Press P or Space to resume", W / 2, H / 2 + 26);
+  }
+
+  ctx.restore();
+
+  // Red flash on hit
+  if (flash > 0) {
+    ctx.fillStyle = "rgba(255,60,60," + (flash / 40) + ")";
+    ctx.fillRect(0, 0, W, H);
+  }
+}
+
+// ---------- main loop ----------
+for (var si = 0; si < 60; si++) {
+  stars.push({ x: rand(0, W), y: rand(0, H), ph: rand(0, 6.28) });
+}
+
+function loop() {
+  if (state === STATE.PLAYING) update();
+  else if (state === STATE.TITLE) {
+    // Idle animation on the title screen: whale swims gently.
+    frame++;
+    whale.x = W / 2 + Math.sin(frame * 0.02) * 60;
+    whale.y = H - 90 + Math.sin(frame * 0.04) * 8;
+    if (frame % 20 === 0) spawnBubble(whale.x, whale.y - 10);
+    for (var b = bubbles.length - 1; b >= 0; b--) {
+      bubbles[b].y -= bubbles[b].vy;
+      if (bubbles[b].y < -10) bubbles.splice(b, 1);
+    }
+  }
+  draw();
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
