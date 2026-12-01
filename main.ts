@@ -23,7 +23,7 @@
 // stand in for /bot and /output:
 //   mkdir -p out && MAKEFUN_BOT_DIR=. MAKEFUN_OUTPUT_DIR=out node main.ts
 
-import { copyFileSync, existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
+import { closeSync, copyFileSync, existsSync, mkdirSync, openSync, readFileSync, readSync, statSync } from 'node:fs';
 import { extname, join } from 'node:path';
 
 const BOT_DIR = process.env.MAKEFUN_BOT_DIR ?? '/bot';
@@ -87,12 +87,31 @@ if (match === null) {
 }
 const [, , handle, statusId] = match as unknown as [string, string, string, string];
 
+// The entry is Omi's: the video must be posted from his public X account.
+// A post from any other handle would be somebody else's entry, not this one.
+if (handle !== 'omiliu130920') {
+  fail(`the post is by @${handle}, not the entry's account @omiliu130920`);
+}
+
 // --- 2. The video the post carries ---------------------------------------
 const videoPath = join(BOT_DIR, VIDEO_FILE);
 if (extname(videoPath) !== '.mp4') {
   fail(`${VIDEO_FILE} is not an .mp4 file`);
 }
 const videoBytes = checkPresent(VIDEO_FILE, videoPath);
+
+// An .mp4 extension is only a name: read the first bytes and require the
+// ISO base-media 'ftyp' box, so a renamed non-video cannot pass as the clip.
+const fd = openSync(videoPath, 'r');
+const header = Buffer.alloc(12);
+try {
+  readSync(fd, header, 0, 12, 0);
+} finally {
+  closeSync(fd);
+}
+if (header.length < 12 || header.toString('ascii', 4, 8) !== 'ftyp') {
+  fail(`${VIDEO_FILE} has no MP4 'ftyp' header — it is not an .mp4 file`);
+}
 const VIDEO_MAX_BYTES = 512 * 1024 * 1024; // X's upload limit
 if (videoBytes > VIDEO_MAX_BYTES) {
   fail(`${VIDEO_FILE} is ${(videoBytes / (1024 * 1024)).toFixed(2)} MiB, over X's 512 MiB upload limit`);
@@ -113,6 +132,15 @@ try {
   copyFileSync(postPath, outputPath);
 } catch (err) {
   fail(`could not copy ${POST_FILE} to ${OUTPUT_DIR} (${(err as Error).message})`);
+}
+
+// A copy call that returns is not proof the bytes landed: re-read both
+// files as byte buffers and compare them, so a truncated or failed write
+// cannot silently hand the house a bad address.
+const sourceBytes = readFileSync(postPath);
+const handedIn = readFileSync(outputPath);
+if (!sourceBytes.equals(handedIn)) {
+  fail(`the copy at ${outputPath} differs from ${postPath}; refusing to hand a bad address to the house`);
 }
 
 console.log(
